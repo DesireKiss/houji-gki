@@ -1,0 +1,512 @@
+name: Build ZRAM Edition (DesireKiss)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ack_branch:
+        description: 'AOSP android14-6.1 分支（2025-12 精确对应原厂 6.1.157）'
+        required: true
+        default: '2025-12'
+        type: choice
+        options:
+          - '2025-12'
+          - '2026-06'
+          - '2026-09'
+          - '2026-12'
+          - 'lts'
+      brand_name:
+        description: '自定义内核版本后缀（最终格式：6.1.x-android14-11-<后缀>）'
+        required: false
+        default: 'DesireKiss'
+        type: string
+      lto_mode:
+        description: 'Clang LTO 优化模式（full 极致优化 / thin 均衡）'
+        required: true
+        default: 'full'
+        type: choice
+        options:
+          - 'full'
+          - 'thin'
+          - 'none'
+      default_cong:
+        description: '默认 TCP 拥塞控制算法'
+        required: true
+        default: 'bbr3'
+        type: choice
+        options:
+          - 'bbr3'
+          - 'bbr'
+          - 'cubic'
+          - 'westwood'
+      default_qdisc:
+        description: '开机默认队列调度（配合 BBRv3 推荐 fq）'
+        required: true
+        default: 'fq'
+        type: choice
+        options:
+          - 'fq'
+          - 'fq_codel'
+          - 'pfifo_fast'
+      enable_zstd_160:
+        description: '启用 Zstd v1.6.0 内核压缩库回移植（含动态压缩等级参数）'
+        required: false
+        default: true
+        type: boolean
+      enable_perf_patches:
+        description: '启用 4 个精选无风险性能补丁（F2FS×2 / ARM64 clear_page / RCU 解绑）'
+        required: false
+        default: true
+        type: boolean
+      enable_upstream_patches:
+        description: '启用 5 个 Linux 7.3/7.4 上游稳态与性能补丁（F2FS/futex/MM 热路径 + v7.4 稳定修复 + TCP ROCCET + uclamp）'
+        required: false
+        default: true
+        type: boolean
+      enable_memcomp:
+        description: '【实验预留】memcomp 内存压缩后端（默认关闭，需小米澎湃 OS 专项适配）'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Validate Experimental Options
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.enable_memcomp }}" = "true" ]; then
+            echo "ERROR: memcomp is currently disabled pending Xiaomi HyperOS zram/node_cache runtime adaptation." >&2
+            exit 1
+          fi
+
+      - name: Free Disk Space & Setup Swap
+        run: |
+          set -euo pipefail
+          echo "=== Disk before cleanup ==="
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
+          sudo docker system prune -af 2>/dev/null || true
+          if [ -d /mnt ] && [ "$(df -BG --output=avail /mnt | tail -n1 | tr -dc '0-9')" -ge 20 ]; then
+            sudo fallocate -l 6G /mnt/swapfile
+            sudo chmod 600 /mnt/swapfile
+            sudo mkswap /mnt/swapfile
+            sudo swapon /mnt/swapfile
+            sudo mkdir -p /mnt/bazel_cache
+            sudo chown -R "$(id -u):$(id -g)" /mnt/bazel_cache
+            echo "BAZEL_OUT_ROOT=/mnt/bazel_cache" >> "$GITHUB_ENV"
+          else
+            echo "BAZEL_OUT_ROOT=${HOME}/.cache/bazel" >> "$GITHUB_ENV"
+          fi
+          echo "=== Disk & Memory after cleanup ==="
+          df -h
+          free -h
+
+      - name: Checkout Custom Config & Patches
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name == 'main' && 'zram' || github.ref_name }}
+
+      - name: Install Host Dependencies & Repo Tool
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex git libelf-dev libssl-dev \
+            lz4 perl python3 rsync unzip wget zip zstd
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod +x /usr/local/bin/repo
+          git config --global user.name "GitHub Actions"
+          git config --global user.email "actions@users.noreply.github.com"
+          git config --global color.ui false
+
+      - name: Sync AOSP android14-6.1 Kernel Source
+        run: |
+          set -euo pipefail
+          BRANCH="android14-6.1-${{ inputs.ack_branch }}"
+          MANIFEST_BRANCH="common-${BRANCH}"
+          COMMON_URL="https://android.googlesource.com/kernel/common"
+
+          mkdir -p "${{ github.workspace }}/kernel"
+          cd "${{ github.workspace }}/kernel"
+
+          MAX_RETRIES=3
+          for attempt in $(seq 1 $MAX_RETRIES); do
+            echo "=== Sync attempt ${attempt}/${MAX_RETRIES} (${MANIFEST_BRANCH}) ==="
+            repo init -u https://android.googlesource.com/kernel/manifest -b "${MANIFEST_BRANCH}" --depth=1
+
+            if git ls-remote "${COMMON_URL}" "${BRANCH}" | grep -q "deprecated"; then
+              sed -i "s|\"${BRANCH}\"|\"deprecated/${BRANCH}\"|g" .repo/manifests/default.xml
+            fi
+
+            if [[ "${{ inputs.ack_branch }}" != "lts" ]]; then
+              LATEST_TAG=$(git ls-remote --tags "${COMMON_URL}" "refs/tags/${BRANCH}_r*" \
+                | awk '{print $2}' | grep -v '\^{}$' | sed 's|refs/tags/||' \
+                | awk -F'_r' '{print $NF+0, $0}' | sort -k1,1n | tail -n 1 | cut -d' ' -f2- || true)
+              if [ -n "${LATEST_TAG}" ]; then
+                echo "[*] Pinning common to tag refs/tags/${LATEST_TAG}"
+                sed -i "/path=\"common\"/ s|revision=\"[^\"]*\"|revision=\"refs/tags/${LATEST_TAG}\"|" .repo/manifests/default.xml
+              fi
+            fi
+
+            if timeout 30m repo sync -c -j"$(nproc)" --no-tags --no-clone-bundle --force-sync; then
+              echo "[+] Repo sync succeeded."
+              break
+            fi
+
+            if [ "${attempt}" -eq "${MAX_RETRIES}" ]; then
+              echo "ERROR: repo sync failed after ${MAX_RETRIES} attempts" >&2
+              exit 1
+            fi
+            echo "[!] Sync failed, retrying in 20s..."
+            sleep 20
+          done
+
+          cd common
+          SUBLEVEL=$(awk -F' = ' '/^SUBLEVEL =/{print $2}' Makefile)
+          COMMIT_SHA=$(git rev-parse --short=12 HEAD)
+          echo "KERNEL_SUBLEVEL=${SUBLEVEL}" >> "$GITHUB_ENV"
+          echo "KERNEL_COMMIT=${COMMIT_SHA}" >> "$GITHUB_ENV"
+          echo "[*] Synced Linux 6.1.${SUBLEVEL} (commit ${COMMIT_SHA})"
+
+      - name: Apply KMI-Safe BBRv3 Patch
+        working-directory: ${{ github.workspace }}/kernel/common
+        run: |
+          set -euo pipefail
+          patch -p1 --forward < "${{ github.workspace }}/patches/bbrv3_6.1.patch"
+          if ! grep -q 'config TCP_CONG_BBR3' net/ipv4/Kconfig; then
+            echo "ERROR: BBRv3 patch did not add config TCP_CONG_BBR3" >&2
+            exit 1
+          fi
+          echo "[+] BBRv3 patch applied cleanly."
+
+      - name: Apply Zstd v1.6.0 Backport Patch
+        if: ${{ inputs.enable_zstd_160 }}
+        working-directory: ${{ github.workspace }}/kernel/common
+        run: |
+          set -euo pipefail
+          git apply --check "${{ github.workspace }}/patches/002-zstd-1.6.0.patch"
+          git apply "${{ github.workspace }}/patches/002-zstd-1.6.0.patch"
+          echo "[+] Zstd v1.6.0 patch applied cleanly."
+
+      - name: Apply Curated Performance Patches
+        if: ${{ inputs.enable_perf_patches }}
+        working-directory: ${{ github.workspace }}/kernel/common
+        run: |
+          set -euo pipefail
+          for p in "${{ github.workspace }}"/patches/perf/*.patch; do
+            echo "[*] Applying $(basename "$p")"
+            patch -p1 --forward < "$p"
+          done
+          echo "[+] All performance patches applied cleanly."
+
+      - name: Apply Curated Linux 7.3/7.4 Upstream Patches
+        if: ${{ inputs.enable_upstream_patches }}
+        working-directory: ${{ github.workspace }}/kernel/common
+        run: |
+          set -euo pipefail
+          for p in "${{ github.workspace }}"/patches/upstream/*.patch; do
+            echo "[*] Applying $(basename "$p")"
+            git apply --check "$p"
+            git apply "$p"
+          done
+          echo "[+] All 5 Linux 7.3/7.4 upstream patches applied cleanly."
+
+      - name: Prepare Defconfig Fragment
+        working-directory: ${{ github.workspace }}/kernel/common
+        run: |
+          set -euo pipefail
+          cp "${{ github.workspace }}/configs/custom.fragment" custom.fragment
+
+          if [ "${{ inputs.enable_upstream_patches }}" = "true" ]; then
+            echo "CONFIG_TCP_CONG_ROCCET=y" >> custom.fragment
+          fi
+
+          # Override default TCP congestion control based on workflow input
+          DEFAULT_CC="${{ inputs.default_cong }}"
+          sed -i '/^CONFIG_DEFAULT_BBR3=/d; /^CONFIG_DEFAULT_BBR=/d; /^CONFIG_DEFAULT_CUBIC=/d; /^CONFIG_DEFAULT_WESTWOOD=/d; /^# CONFIG_DEFAULT_CUBIC is not set/d; /^CONFIG_DEFAULT_TCP_CONG=/d' custom.fragment
+
+          case "${DEFAULT_CC}" in
+            bbr3)
+              cat <<'EOF' >> custom.fragment
+          CONFIG_DEFAULT_BBR3=y
+          # CONFIG_DEFAULT_CUBIC is not set
+          CONFIG_DEFAULT_TCP_CONG="bbr3"
+          EOF
+              ;;
+            bbr)
+              cat <<'EOF' >> custom.fragment
+          CONFIG_DEFAULT_BBR=y
+          # CONFIG_DEFAULT_CUBIC is not set
+          CONFIG_DEFAULT_TCP_CONG="bbr"
+          EOF
+              ;;
+            westwood)
+              cat <<'EOF' >> custom.fragment
+          CONFIG_DEFAULT_WESTWOOD=y
+          # CONFIG_DEFAULT_CUBIC is not set
+          CONFIG_DEFAULT_TCP_CONG="westwood"
+          EOF
+              ;;
+            cubic)
+              cat <<'EOF' >> custom.fragment
+          CONFIG_DEFAULT_CUBIC=y
+          CONFIG_DEFAULT_TCP_CONG="cubic"
+          EOF
+              ;;
+          esac
+
+          # Override default packet scheduler (qdisc) based on workflow input
+          DEFAULT_QDISC="${{ inputs.default_qdisc }}"
+          sed -i '/^CONFIG_NET_SCH_DEFAULT=/d; /^CONFIG_DEFAULT_FQ=/d; /^CONFIG_DEFAULT_FQ_CODEL=/d; /^CONFIG_DEFAULT_PFIFO_FAST=/d; /^# CONFIG_DEFAULT_PFIFO_FAST is not set/d; /^CONFIG_DEFAULT_NET_SCH=/d' custom.fragment
+
+          case "${DEFAULT_QDISC}" in
+            fq)
+              cat <<'EOF' >> custom.fragment
+          CONFIG_NET_SCH_DEFAULT=y
+          CONFIG_DEFAULT_FQ=y
+          # CONFIG_DEFAULT_PFIFO_FAST is not set
+          CONFIG_DEFAULT_NET_SCH="fq"
+          EOF
+              ;;
+            fq_codel)
+              cat <<'EOF' >> custom.fragment
+          CONFIG_NET_SCH_DEFAULT=y
+          CONFIG_DEFAULT_FQ_CODEL=y
+          # CONFIG_DEFAULT_PFIFO_FAST is not set
+          CONFIG_DEFAULT_NET_SCH="fq_codel"
+          EOF
+              ;;
+            pfifo_fast)
+              cat <<'EOF' >> custom.fragment
+          # CONFIG_NET_SCH_DEFAULT is not set
+          EOF
+              ;;
+          esac
+
+          echo "=== Final custom.fragment ==="
+          cat custom.fragment
+
+      - name: Apply Branding, Real Timestamp & Kleaf Cleanup
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+
+          # 1. Remove -dirty / -maybe-dirty suffix
+          if [ -f "build/kernel/kleaf/impl/stamp.bzl" ]; then
+            sed -i "/stable_scmversion_cmd/s/-maybe-dirty//g" build/kernel/kleaf/impl/stamp.bzl
+          fi
+          if [ -f "common/scripts/setlocalversion" ]; then
+            sed -i 's/-dirty//' common/scripts/setlocalversion
+          fi
+
+          # 2. Append custom brand AFTER -android14-11 KMI prefix -> 6.1.157-android14-11-DesireKiss
+          RAW_BRAND="${{ inputs.brand_name }}"
+          CLEAN_BRAND=$(printf '%s' "${RAW_BRAND}" | tr -cd 'A-Za-z0-9._-')
+          BRAND_TAG="${CLEAN_BRAND:-GKI}"
+          echo "CLEAN_BRAND=${CLEAN_BRAND}" >> "$GITHUB_ENV"
+          echo "BRAND_TAG=${BRAND_TAG}" >> "$GITHUB_ENV"
+          if [ -n "${CLEAN_BRAND}" ]; then
+            python3 - "${CLEAN_BRAND}" <<'PYEOF'
+          import pathlib, sys
+          brand = sys.argv[1]
+          p = pathlib.Path("common/scripts/setlocalversion")
+          txt = p.read_text(encoding="utf-8")
+          target = '\necho "$res"\n'
+          replacement = '\necho "${' + 'res}-' + brand + '"\n'
+          assert target in txt, "Expected final echo \"$res\" not found in setlocalversion"
+          p.write_text(txt.replace(target, replacement, 1), encoding="utf-8")
+          print(f"[+] Patched setlocalversion to append -{brand}")
+          PYEOF
+            chmod +x common/scripts/setlocalversion
+            tail -n 3 common/scripts/setlocalversion
+          fi
+
+          # 3. Inject real UTC build timestamp into build.config.gki.aarch64 (replaces 1970-01-01)
+          BUILD_EPOCH=$(date -u +%s)
+          BUILD_STAMP=$(date -u '+%a %b %e %H:%M:%S UTC %Y')
+          echo "BUILD_STAMP=${BUILD_STAMP}" >> "$GITHUB_ENV"
+          cat <<EOF >> common/build.config.gki.aarch64
+
+          # Real build timestamp injected by workflow
+          export SOURCE_DATE_EPOCH=${BUILD_EPOCH}
+          export KBUILD_BUILD_TIMESTAMP="${BUILD_STAMP}"
+          EOF
+          echo "[+] Injected KBUILD_BUILD_TIMESTAMP=${BUILD_STAMP}"
+
+          # 4. Remove protected exports lists to prevent spurious Bazel build failure
+          rm -rf common/android/abi_gki_protected_exports_*
+          if grep -q '"protected_exports_list"[[:space:]]*:[[:space:]]*"android/abi_gki_protected_exports_aarch64"' common/BUILD.bazel; then
+            perl -pi -e 's/^\s*"protected_exports_list"\s*:\s*"android\/abi_gki_protected_exports_aarch64",\s*$//;' common/BUILD.bazel
+          fi
+          if grep -q '^protected_modules = ' common/modules.bzl; then
+            sed -i 's/protected_modules = \[.*\]/protected_modules = []/' common/modules.bzl
+          fi
+
+          cd common
+          git add -A
+          git commit -m "Custom(${CLEAN_BRAND:-GKI}): BBRv3 + ROCCET + FQ/CAKE + NetStack + Zstd1.6 + 7.3/7.4 + Perf"
+
+      - name: Build GKI Kernel with Kleaf (Bazel)
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+          LTO_MODE="${{ inputs.lto_mode }}"
+          echo "[*] Building //common:kernel_aarch64 with --lto=${LTO_MODE}"
+          tools/bazel --output_user_root="${BAZEL_OUT_ROOT}" build \
+            --lto="${LTO_MODE}" \
+            --defconfig_fragment=//common:custom.fragment \
+            //common:kernel_aarch64
+
+      - name: GKI KMI / ABI Gate (Zero CRC Drift Check)
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+          SYMVERS="bazel-bin/common/kernel_aarch64/Module.symvers"
+          STG=$(find -L common -maxdepth 4 -name 'abi_gki_aarch64.stg' -type f -size +0 | head -n1 || true)
+          if [ ! -f "${SYMVERS}" ]; then
+            echo "ERROR: Module.symvers not found at ${SYMVERS}" >&2
+            exit 1
+          fi
+          if [ -z "${STG}" ] || [ ! -f "${STG}" ]; then
+            echo "ERROR: Stock abi_gki_aarch64.stg not found!" >&2
+            exit 1
+          fi
+          echo "[*] Comparing ${SYMVERS} against stock ${STG}"
+
+          awk -F'\t' 'NF>=2 && $1 ~ /^0x/ {print $2"\t"$1}' "${SYMVERS}" | LC_ALL=C sort -u > /tmp/ours.tsv
+          awk '
+            /^elf_symbol \{/ {insym=1; nm=""; crc=""; next}
+            insym && /^[[:space:]]*name:[[:space:]]*"/ {nm=$0; sub(/.*name:[[:space:]]*"/, "", nm); sub(/".*/, "", nm); next}
+            insym && /^[[:space:]]*crc:[[:space:]]*0x/ {crc=$2; next}
+            insym && /^\}/ {if (nm != "" && crc != "") print nm"\t"crc; insym=0; next}
+          ' "${STG}" | LC_ALL=C sort -u > /tmp/stock.tsv
+
+          for f in /tmp/ours.tsv /tmp/stock.tsv; do
+            perl -F'\t' -lane 'printf "%s\t0x%08x\n", $F[0], hex($F[1]) if @F >= 2' "$f" \
+              | LC_ALL=C sort -u > "$f.norm" && mv "$f.norm" "$f"
+          done
+
+          LC_ALL=C join -t $'\t' -1 1 -2 1 /tmp/ours.tsv /tmp/stock.tsv > /tmp/joined.tsv
+          COMPARED=$(wc -l < /tmp/joined.tsv)
+          awk -F'\t' '$2!=$3' /tmp/joined.tsv > /tmp/drift.tsv
+          DRIFTED=$(wc -l < /tmp/drift.tsv)
+
+          echo "[*] ABI Gate: compared ${COMPARED} stock GKI symbols, drifted = ${DRIFTED}"
+          if [ "${DRIFTED}" -gt 0 ]; then
+            echo "ERROR: ${DRIFTED} KMI symbol CRC(s) drifted from stock GKI ABI! Refusing to package:" >&2
+            head -n 40 /tmp/drift.tsv >&2
+            exit 1
+          fi
+          echo "[+] ABI Gate PASSED: 0 of ${COMPARED} KMI symbol CRCs changed!"
+
+      - name: Verify Built .config, Branding & Timestamp
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+          CONFIG_FILE=$(find bazel-bin/common -maxdepth 4 -name .config -type f | head -n1 || true)
+          IMAGE_PATH="bazel-bin/common/kernel_aarch64/Image"
+          if [ -z "${CONFIG_FILE}" ] || [ ! -f "${CONFIG_FILE}" ]; then
+            echo "ERROR: Built .config not found!" >&2
+            exit 1
+          fi
+          cp "${CONFIG_FILE}" "${{ github.workspace }}/built.config"
+
+          REQUIRED_FLAGS=(
+            "CONFIG_TCP_CONG_ADVANCED=y"
+            "CONFIG_TCP_CONG_BBR=y"
+            "CONFIG_TCP_CONG_BBR3=y"
+            "CONFIG_TCP_CONG_CUBIC=y"
+            "CONFIG_TCP_CONG_WESTWOOD=y"
+            "CONFIG_TCP_CONG_HYBLA=y"
+            "CONFIG_TCP_CONG_ILLINOIS=y"
+            "CONFIG_TCP_CONG_VENO=y"
+            "CONFIG_NET_SCH_CAKE=y"
+            "CONFIG_NET_SCH_FQ=y"
+            "CONFIG_IP_SET=y"
+            "CONFIG_IP6_NF_NAT=y"
+            "CONFIG_IP6_NF_TARGET_MASQUERADE=y"
+            "CONFIG_IP_NF_TARGET_TTL=y"
+            "CONFIG_IP6_NF_TARGET_HL=y"
+            "CONFIG_DEFAULT_TCP_CONG=\"${{ inputs.default_cong }}\""
+          )
+
+          if [ "${{ inputs.enable_upstream_patches }}" = "true" ]; then
+            REQUIRED_FLAGS+=("CONFIG_TCP_CONG_ROCCET=y")
+          fi
+
+          if [ "${{ inputs.default_qdisc }}" != "pfifo_fast" ]; then
+            REQUIRED_FLAGS+=("CONFIG_NET_SCH_DEFAULT=y")
+            REQUIRED_FLAGS+=("CONFIG_DEFAULT_NET_SCH=\"${{ inputs.default_qdisc }}\"")
+          fi
+
+          if [ "${{ inputs.lto_mode }}" = "full" ]; then
+            REQUIRED_FLAGS+=("CONFIG_LTO_CLANG_FULL=y")
+          elif [ "${{ inputs.lto_mode }}" = "thin" ]; then
+            REQUIRED_FLAGS+=("CONFIG_LTO_CLANG_THIN=y")
+          else
+            REQUIRED_FLAGS+=("CONFIG_LTO_NONE=y")
+          fi
+
+          for flag in "${REQUIRED_FLAGS[@]}"; do
+            if ! grep -qxF "${flag}" "${CONFIG_FILE}"; then
+              echo "ERROR: Expected config missing: ${flag}" >&2
+              grep -E 'TCP_CONG|NET_SCH|IP_SET|IP6_NF_NAT|TARGET_TTL|TARGET_HL|LTO_' "${CONFIG_FILE}" || true
+              exit 1
+            fi
+            echo "  [OK] ${flag}"
+          done
+
+          # Verify embedded Linux version string & timestamp inside Image
+          VER_LINE=$(strings "${IMAGE_PATH}" | grep -m1 '^Linux version 6\.1\.' || true)
+          echo "[*] Built Image version string: ${VER_LINE}"
+          if [ -n "${CLEAN_BRAND}" ] && [[ "${VER_LINE}" != *"6.1.${KERNEL_SUBLEVEL}-android14-11-${CLEAN_BRAND}"* ]]; then
+            echo "ERROR: Expected brand '6.1.${KERNEL_SUBLEVEL}-android14-11-${CLEAN_BRAND}' not found in Image!" >&2
+            exit 1
+          fi
+          if [[ "${VER_LINE}" == *"1970"* ]]; then
+            echo "WARNING: Build timestamp still shows 1970!" >&2
+          fi
+
+      - name: Package AnyKernel3 Flashable Zip
+        run: |
+          set -euo pipefail
+          IMAGE_PATH="${{ github.workspace }}/kernel/bazel-bin/common/kernel_aarch64/Image"
+          if [ ! -f "${IMAGE_PATH}" ]; then
+            echo "ERROR: Kernel Image not found at ${IMAGE_PATH}" >&2
+            exit 1
+          fi
+
+          mkdir -p "${{ github.workspace }}/out"
+          cp "${IMAGE_PATH}" "${{ github.workspace }}/out/Image"
+          cp "${{ github.workspace }}/built.config" "${{ github.workspace }}/out/built.config"
+
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "${{ github.workspace }}/AK3"
+          rm -rf "${{ github.workspace }}/AK3/.git" "${{ github.workspace }}/AK3/README.md" "${{ github.workspace }}/AK3/modules" "${{ github.workspace }}/AK3/patch" "${{ github.workspace }}/AK3/ramdisk"
+          cp "${{ github.workspace }}/anykernel/anykernel.sh" "${{ github.workspace }}/AK3/anykernel.sh"
+          cp "${IMAGE_PATH}" "${{ github.workspace }}/AK3/Image"
+
+          BRAND_TAG="${CLEAN_BRAND:-GKI}"
+          ZIP_NAME="Xiaomi14-houji-6.1.${KERNEL_SUBLEVEL}-${BRAND_TAG}-BBRv3-FQ-CAKE-LTO_${{ inputs.lto_mode }}-AnyKernel3.zip"
+          cd "${{ github.workspace }}/AK3"
+          zip -r9 "${{ github.workspace }}/out/${ZIP_NAME}" .
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          ls -lh "${{ github.workspace }}/out/"
+
+      - name: Upload AnyKernel3 Flashable Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Xiaomi14-AnyKernel3-6.1.${{ env.KERNEL_SUBLEVEL }}-${{ env.BRAND_TAG }}-LTO_${{ inputs.lto_mode }}
+          path: ${{ github.workspace }}/out/*.zip
+          retention-days: 30
+
+      - name: Upload Raw Image & Built Config
+        uses: actions/upload-artifact@v4
+        with:
+          name: Xiaomi14-Image-and-Config-6.1.${{ env.KERNEL_SUBLEVEL }}-${{ env.BRAND_TAG }}
+          path: |
+            ${{ github.workspace }}/out/Image
+            ${{ github.workspace }}/out/built.config
+          retention-days: 14
