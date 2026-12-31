@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DesireKiss <61086808+DesireKiss@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:18:00 +0800
+Subject: [PATCH] sched/core: reject out-of-range uclamp values in uclamp_validate()
+
+Standalone backport of upstream 8127ec8458df fixing signed int overflow in
+uclamp_validate() on Linux 6.1.
+---
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 651fa46ac9f5d5f3b099fe35bcddd9d2e9f69e7a..b029adfb15ce93ed53b7a5c8d7a80f5962b9071f 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -1901,14 +1901,14 @@ static int uclamp_validate(struct task_struct *p,
+ 	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MIN) {
+ 		util_min = attr->sched_util_min;
+ 
+-		if (util_min + 1 > SCHED_CAPACITY_SCALE + 1)
++		if (util_min < -1 || util_min > SCHED_CAPACITY_SCALE)
+ 			return -EINVAL;
+ 	}
+ 
+ 	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX) {
+ 		util_max = attr->sched_util_max;
+ 
+-		if (util_max + 1 > SCHED_CAPACITY_SCALE + 1)
++		if (util_max < -1 || util_max > SCHED_CAPACITY_SCALE)
+ 			return -EINVAL;
+ 	}
+ 
