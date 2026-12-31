@@ -1,10 +1,10 @@
 > 当前分支：**`memcomp`（满血 Memcomp + LZ4KDS 实验版）** ｜ [返回仓库总览 (`main`)](https://github.com/DesireKiss/houji-gki) ｜ [切换到纯净 ZRAM 稳态版 (`zram`)](https://github.com/DesireKiss/houji-gki/tree/zram)
 
-# Xiaomi 14 (houji) GKI 6.1 满血 Memcomp 内核（DesireKiss Full Edition）
+# 小米 14 (houji) GKI 6.1 定制内核（Memcomp 满血版）
 
 专为 **小米 14（`houji` / SM8650 / 澎湃 OS `OS4.0.2.0` / `6.1.157-android14-11`）** 打造的满血 **Memcomp + LZ4KDS (SDDC v2) + BBRv3 + ROCCET + Zstd v1.6.0 + Full LTO** 云编译仓库。
 
-## 核心亮点：**完全不动 `vendor_boot_a`，纯 AK3 一键只刷 `boot_a`！**
+## 核心亮点：完全不动 vendor_boot_a，纯 AK3 一键只刷 boot_a！
 
 通过内置 [0032-memcomp-skip-external-zram-zsmalloc-modules.patch](patches/memcomp/0032-memcomp-skip-external-zram-zsmalloc-modules.patch)，在 `CONFIG_MEMCOMP=y` 时内核自动对外部 `zram.ko` / `zsmalloc.ko` 加载请求返回 `-EEXIST`（AOSP `libmodprobe` 将其视为已就绪成功），从而：
 - **`vendor_boot_a` 100% 原封不动**，无需手动重打包 `vendor_boot` 或 `boot` cmdline；
