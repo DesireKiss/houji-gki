@@ -1,4 +1,4 @@
-# Xiaomi 14 (`houji`) GKI 6.1 定制内核双版本仓库（DesireKiss Edition）
+# 小米 14 (houji) GKI 6.1 定制内核双版本仓库
 
 专为 **小米 14（`houji` / SM8650 / 澎湃 OS 4 / `6.1.157-android14-11`）** 打造的 GKI 2.0 定制内核仓库，采用**双分支完全隔离架构**维护两个独立版本，内置 **GKI KMI / ABI 零漂移自动门禁**，100% 复用原厂高通/小米闭源驱动模块。
 
@@ -49,7 +49,7 @@
 
 > 编译完成后可在对应 Run 页面底部 **Artifacts** 下载产物（外层压缩包需解压一次，取出里面的 `*-AnyKernel3.zip`）；也可直接在仓库 **Releases** 页面下载已发布的成品包。
 
-### 2. 刷入与回滚（仅刷 `boot`，不动 `init_boot` / `vendor_boot`）
+### 2. 刷入与回滚（仅刷 boot，不动 init_boot / vendor_boot）
 > **刷机提示**：首次刷入前请务必备份手机原厂 `boot_a` / `boot_b` 镜像。
 
 1. 将对应版本的 `*-AnyKernel3.zip` 放到手机 `/sdcard/Download/`。
