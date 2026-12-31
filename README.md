@@ -1,6 +1,6 @@
 > 当前分支：**`zram`（纯净稳态 ZRAM 主力版）** ｜ [返回仓库总览 (`main`)](https://github.com/DesireKiss/houji-gki) ｜ [切换到满血 Memcomp 版 (`memcomp`)](https://github.com/DesireKiss/houji-gki/tree/memcomp)
 
-# Xiaomi 14 (houji) GKI 6.1 定制内核云编译仓库（DesireKiss Edition）
+# 小米 14 (houji) GKI 6.1 定制内核（ZRAM 稳态版）
 
 基于 Google AOSP `android14-6.1` GKI 2.0 内核，通过 GitHub Actions + Kleaf (Bazel) 自动编译，内置 **GKI KMI / ABI 零漂移门禁**，100% 复用手机原厂 500 个高通/小米 `.ko` 驱动模块。
 
@@ -27,7 +27,7 @@
 
 ## 触发编译
 
-打开 **Actions** → **Build Xiaomi 14 GKI Kernel (DesireKiss Edition)** → **Run workflow**，默认参数即全功能稳态版。
+打开 **Actions** → **Build ZRAM Edition (DesireKiss)** → **Run workflow**，默认参数即全功能稳态版。
 
 ## 刷入与验证
 
