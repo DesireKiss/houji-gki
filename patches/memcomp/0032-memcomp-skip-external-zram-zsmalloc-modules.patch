@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DesireKiss <61086808+DesireKiss@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 18:00:00 +0800
+Subject: [PATCH] module: skip external zram/zsmalloc with -EEXIST when MEMCOMP is enabled
+
+Allows booting CONFIG_MEMCOMP=y with stock vendor_boot / system_dlkm untouched:
+AOSP libmodprobe treats -EEXIST from finit_module() as already-loaded success,
+so first_stage_init and dependent vendor modules (e.g. node_cache.ko) continue
+cleanly while external zram.ko and zsmalloc.ko are never loaded.
+---
+diff --git a/kernel/module/main.c b/kernel/module/main.c
+index 3269f6c..014d762 100644
+--- a/kernel/module/main.c
++++ b/kernel/module/main.c
+@@ -2742,6 +2742,14 @@ static int load_module(struct load_info *info, const char __user *uargs,
+ 	 * Now that we know we have the correct module name, check
+ 	 * if it's blacklisted.
+ 	 */
++#ifdef CONFIG_MEMCOMP
++	if (!strcmp(info->name, "zram") || !strcmp(info->name, "zsmalloc")) {
++		pr_info("memcomp: skipping external module %s (handled in-kernel)\n",
++			info->name);
++		err = -EEXIST;
++		goto free_copy;
++	}
++#endif
+ 	if (blacklisted(info->name)) {
+ 		err = -EPERM;
+ 		pr_err("Module %s is blacklisted\n", info->name);
