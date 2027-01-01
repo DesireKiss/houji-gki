@@ -23,11 +23,12 @@
   3. `arm64` `clear_page` 16 字节对齐加速
   4. `rcu` 宽限期工作队列改为 `WQ_UNBOUND` 减少大核唤醒
 - **Clang Full LTO**：默认 `--lto=full` 全内核全局链接优化（支持在触发时切换 `full` / `thin` / `none`）
+- **可选 BORE 5.1.0 调度器**：工作流 `enable_bore` 默认关闭；开启后编译适配 Android 6.1 GKI 的 BORE 补丁，并在内核版本后缀标记 `BORE5.1.0`
 - **GKI KMI / ABI 自动门禁**：编译后自动比对 `Module.symvers` 与原厂 `abi_gki_aarch64.stg`，确保 **0 个导出符号 CRC 漂移**才会打包
 
 ## 触发编译
 
-打开 **Actions** → **Build ZRAM Edition (DesireKiss)** → **Run workflow**，默认参数即全功能稳态版。
+打开 **Actions** → **Build ZRAM Edition (DesireKiss)** → **Run workflow**，默认参数构建稳态版；需要 BORE 时将 `enable_bore` 设为 `true`。
 
 ## 刷入与验证
 
@@ -39,5 +40,7 @@ uname -a
 cat /proc/sys/net/ipv4/tcp_congestion_control
 cat /proc/sys/net/ipv4/tcp_available_congestion_control
 cat /proc/sys/net/core/default_qdisc
+# 仅 enable_bore=true 的构建提供此 sysctl
+cat /proc/sys/kernel/sched_bore
 wc -l < /proc/modules
 ```
