@@ -63,6 +63,11 @@ on:
         required: false
         default: true
         type: boolean
+      enable_bore:
+        description: '启用适配 Android 6.1 GKI 的 BORE 5.1.0 调度器补丁'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   build:
@@ -199,11 +204,26 @@ jobs:
           done
           echo "[+] All 4 performance patches applied cleanly."
 
+      - name: Apply BORE 5.1.0 Android 6.1 Scheduler Patch
+        if: ${{ inputs.enable_bore }}
+        working-directory: ${{ github.workspace }}/kernel/common
+        run: |
+          set -euo pipefail
+          BORE_PATCH="${{ github.workspace }}/patches/bore/0001-sched-bore-5.1.0-android14-6.1.patch"
+          git apply --check "${BORE_PATCH}"
+          git apply "${BORE_PATCH}"
+          echo "[+] BORE 5.1.0 scheduler patch applied cleanly."
+
       - name: Prepare Defconfig Fragment
         working-directory: ${{ github.workspace }}/kernel/common
         run: |
           set -euo pipefail
           cp "${{ github.workspace }}/configs/custom.fragment" custom.fragment
+
+          sed -i '/^CONFIG_SCHED_BORE=/d; /^# CONFIG_SCHED_BORE is not set$/d' custom.fragment
+          if [ "${{ inputs.enable_bore }}" = "true" ]; then
+            echo "CONFIG_SCHED_BORE=y" >> custom.fragment
+          fi
 
           # Set default memcomp compressor from workflow input
           COMP="${{ inputs.memcomp_compressor }}"
@@ -291,6 +311,13 @@ jobs:
           # 2. Append custom brand AFTER -android14-11 KMI prefix
           RAW_BRAND="${{ inputs.brand_name }}"
           CLEAN_BRAND=$(printf '%s' "${RAW_BRAND}" | tr -cd 'A-Za-z0-9._-')
+          if [ "${{ inputs.enable_bore }}" = "true" ]; then
+            if [ -n "${CLEAN_BRAND}" ]; then
+              CLEAN_BRAND="${CLEAN_BRAND}-BORE5.1.0"
+            else
+              CLEAN_BRAND="BORE5.1.0"
+            fi
+          fi
           BRAND_TAG="${CLEAN_BRAND:-GKI-memcomp}"
           echo "CLEAN_BRAND=${CLEAN_BRAND}" >> "$GITHUB_ENV"
           echo "BRAND_TAG=${BRAND_TAG}" >> "$GITHUB_ENV"
@@ -440,6 +467,10 @@ jobs:
             REQUIRED_FLAGS+=("CONFIG_DEFAULT_NET_SCH=\"${{ inputs.default_qdisc }}\"")
           fi
 
+          if [ "${{ inputs.enable_bore }}" = "true" ]; then
+            REQUIRED_FLAGS+=("CONFIG_SCHED_BORE=y")
+          fi
+
           if [ "${{ inputs.lto_mode }}" = "full" ]; then
             REQUIRED_FLAGS+=("CONFIG_LTO_CLANG_FULL=y")
           elif [ "${{ inputs.lto_mode }}" = "thin" ]; then
@@ -451,7 +482,7 @@ jobs:
           for flag in "${REQUIRED_FLAGS[@]}"; do
             if ! grep -qxF "${flag}" "${CONFIG_FILE}"; then
               echo "ERROR: Expected config missing: ${flag}" >&2
-              grep -E 'MEMCOMP|ZRAM|ZSWAP|ZSMALLOC|LZ4KD|MODULE_SIG_PROTECT|TCP_CONG|NET_SCH|IP_SET|LTO_' "${CONFIG_FILE}" || true
+              grep -E 'MEMCOMP|ZRAM|ZSWAP|ZSMALLOC|LZ4KD|MODULE_SIG_PROTECT|SCHED_BORE|TCP_CONG|NET_SCH|IP_SET|LTO_' "${CONFIG_FILE}" || true
               exit 1
             fi
             echo "  [OK] ${flag}"

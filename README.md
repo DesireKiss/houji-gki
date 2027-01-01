@@ -19,6 +19,7 @@
 - **开机原生 `fq` + `cake` + 网络协议栈全家桶**：`IP Set`、`IPv6 NAT / MASQUERADE`、`Netfilter TTL / HL`、`CONNMARK`
 - **Zstd v1.6.0 内核压缩库回移植** + **4 个精选无风险性能补丁**（F2FS×2 + ARM64 `clear_page` 16B 对齐 + RCU `WQ_UNBOUND`）
 - **Clang Full LTO（`--lto=full`）** + **专属名称 `6.1.157-android14-11-DesireKiss-memcomp`** + **真实 UTC 编译时间**
+- **可选 BORE 5.1.0 调度器**：工作流 `enable_bore` 默认关闭；开启后编译适配 Android 6.1 GKI 的 BORE 补丁，并在内核版本后缀标记 `BORE5.1.0`
 - **GKI KMI / ABI 自动门禁**：强制校验 0 个导出符号 CRC 漂移（含内置 `zs_*` 符号）
 
 ## 刷入前准备与开机调优
@@ -34,6 +35,8 @@ cat /sys/kernel/mm/memcomp/compressor
 cat /sys/kernel/mm/memcomp/stat
 cat /sys/kernel/mm/memcomp/sddc
 cat /sys/kernel/mm/lru_gen/enabled
+# 仅 enable_bore=true 的构建提供此 sysctl
+cat /proc/sys/kernel/sched_bore
 cat /proc/sys/net/ipv4/tcp_congestion_control
 cat /proc/sys/net/core/default_qdisc
 ls /sys/block | grep zram || echo "NO_ZRAM_OK"
